@@ -6,6 +6,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -892,6 +893,44 @@ func DecodeFTPayload(rdata []byte) ([]byte, error) {
 	return decodeDNSKEYPayload(rdata)
 }
 
+// decodeLogf mencatat RDATA service-binding yang gagal cek ketat (fix2).
+// Didaftarkan lewat SetDecodeLogFunc; nil = diam.
+var decodeLogf func(string, ...interface{})
+
+// SetDecodeLogFunc mendaftarkan fungsi log untuk decoder (dipakai slowdns
+// agar RDATA yang ditolak cek ketat muncul di tab LOG beserta buktinya).
+func SetDecodeLogFunc(f func(string, ...interface{})) {
+	decodeLogf = f
+}
+
+// serviceBindingTypeName mengembalikan nama tampilan untuk tipe RR 64/65.
+func serviceBindingTypeName(t uint16) string {
+	if t == RRTypeSVCB {
+		return "SVCB"
+	}
+	return "HTTPS"
+}
+
+// logRejectedServiceBinding mencatat satu RDATA yang gagal cek ketat:
+// tipe record, panjang total, field panjang u16[5:7] vs len-7 yang
+// diharapkan (membedakan truncation di path vs SVCB RFC 9460 asli), dan
+// ~64 byte pertama sebagai hex. Dipanggil sebelum fallback mentah,
+// supaya format asli server terlihat di LOG.
+func logRejectedServiceBinding(rrType uint16, rdata []byte) {
+	if decodeLogf == nil {
+		return
+	}
+	preview := rdata
+	if len(preview) > 64 {
+		preview = preview[:64]
+	}
+	hdrLen := -1
+	if len(rdata) >= 7 {
+		hdrLen = int(binary.BigEndian.Uint16(rdata[5:7]))
+	}
+	decodeLogf("SlowDNS: RDATA %s tidak lolos header ketat, pakai mentah • len=%d • u16=%d • want=%d • hex=%s", serviceBindingTypeName(rrType), len(rdata), hdrLen, len(rdata)-7, hex.EncodeToString(preview))
+}
+
 // decodeServiceBindingPayload mengambil muatan dari RDATA SVCB/HTTPS
 // (64/65) ala ePro (SLOWDNS-DEEP-DIVE.md section 1.2): header 8 byte
 // ketat - byte[0:4] harus 0x00000100, byte[4] harus 0x00, u16 big-endian
@@ -986,7 +1025,20 @@ func DecodePayload(rr RR) ([]byte, error) {
 	case RRTypeDNSKEY:
 		return decodeDNSKEYPayload(rr.Data)
 	case RRTypeSVCB, RRTypeHTTPS:
-		return decodeServiceBindingPayload(rr.Data)
+		payload, err := decodeServiceBindingPayload(rr.Data)
+		if err == nil {
+			return payload, nil
+		}
+		// Cek ketat gagal (fix2): catat RDATA-nya lalu pakai seluruh
+		// RDATA sebagai payload mentah. Server ini mengirim jawaban
+		// yang tidak cocok header 8 byte hasil RE (HC 8.1.15 Patch 1);
+		// bila isinya byte terowongan mentah, fallback ini langsung
+		// konek — bila ternyata record HTTPS standar, byte yang
+		// ter-log membuktikan format aslinya.
+		logRejectedServiceBinding(rr.Type, rr.Data)
+		out := make([]byte, len(rr.Data))
+		copy(out, rr.Data)
+		return out, nil
 	case RRTypeBX:
 		return decodeBXPayload(rr.Data)
 	case RRTypeHC, RRTypeLC:

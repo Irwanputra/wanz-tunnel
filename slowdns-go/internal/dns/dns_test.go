@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -94,6 +95,76 @@ func TestDecodeServiceBindingStrict(t *testing.T) {
 	old := []byte{0, 1, 0, 0, 1, 0, 2, 'h', '2'}
 	if _, err := decodeServiceBindingPayload(old); err == nil {
 		t.Fatal("RDATA SVCB gaya RFC 9460 tahap 1 harus ditolak decoder ketat")
+	}
+}
+
+// TestDecodePayloadServiceBindingFallback (fix2): RDATA SVCB/HTTPS yang
+// gagal cek ketat tidak lagi error di DecodePayload — dicatat lewat hook
+// lalu dipakai mentah sebagai payload.
+func TestDecodePayloadServiceBindingFallback(t *testing.T) {
+	// Header ketat tetap diterima (jalur utama tidak berubah).
+	for _, typ := range []uint16{RRTypeSVCB, RRTypeHTTPS} {
+		rr := RR{Type: typ, Data: serviceBindingRData([]byte("hello"))}
+		payload, err := DecodePayload(rr)
+		if err != nil {
+			t.Fatalf("DecodePayload tipe %d valid: %v", typ, err)
+		}
+		if string(payload) != "hello" {
+			t.Fatalf("tipe %d payload = %q, want %q", typ, payload, "hello")
+		}
+	}
+
+	// RDATA tanpa header sama sekali -> fallback mentah, tanpa error.
+	raw := []byte("rawtunnelbytes-tanpa-header")
+	for _, typ := range []uint16{RRTypeSVCB, RRTypeHTTPS} {
+		rr := RR{Type: typ, Data: raw}
+		payload, err := DecodePayload(rr)
+		if err != nil {
+			t.Fatalf("DecodePayload tipe %d tanpa header: %v", typ, err)
+		}
+		if !bytes.Equal(payload, raw) {
+			t.Fatalf("tipe %d fallback = %q, want %q", typ, payload, raw)
+		}
+	}
+
+	// Varian header rusak -> fallback mentah juga.
+	bad := serviceBindingRData([]byte("h"))
+	bad[2] = 0x02 // byte[0:4] salah
+	rr := RR{Type: RRTypeHTTPS, Data: bad}
+	payload, err := DecodePayload(rr)
+	if err != nil {
+		t.Fatalf("DecodePayload header rusak: %v", err)
+	}
+	if !bytes.Equal(payload, bad) {
+		t.Fatalf("header rusak fallback = %q, want %q", payload, bad)
+	}
+
+	// RDATA yang ditolak cek ketat tetap ter-log (tipe, panjang, hex).
+	var got []string
+	saved := decodeLogf
+	SetDecodeLogFunc(func(format string, args ...interface{}) {
+		got = append(got, fmt.Sprintf(format, args...))
+	})
+	defer SetDecodeLogFunc(saved)
+	rr = RR{Type: RRTypeSVCB, Data: []byte{0x11, 0x22, 0x33}}
+	if _, err := DecodePayload(rr); err != nil {
+		t.Fatalf("DecodePayload log-test: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("log hook dipanggil %d kali, want 1 (%q)", len(got), got)
+	}
+	if !strings.Contains(got[0], "SVCB") || !strings.Contains(got[0], "len=3") || !strings.Contains(got[0], "u16=-1") || !strings.Contains(got[0], "112233") {
+		t.Fatalf("log hook = %q, want tipe SVCB, len=3, u16=-1, hex 112233", got[0])
+	}
+
+	// RDATA valid ketat tidak memicu log.
+	got = nil
+	rr = RR{Type: RRTypeHTTPS, Data: serviceBindingRData([]byte("ok"))}
+	if _, err := DecodePayload(rr); err != nil {
+		t.Fatalf("DecodePayload valid log-test: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("RDATA valid memicu log: %q", got)
 	}
 }
 

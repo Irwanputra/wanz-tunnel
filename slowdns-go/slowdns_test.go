@@ -495,8 +495,12 @@ func TestDecodeServiceBinding(t *testing.T) {
 	if ans, err := dns.DecodeAnswers(msg, domain); err != nil || len(ans) != 1 || !bytes.Equal(ans[0], payload) {
 		t.Fatalf("DecodeAnswers SVCB = %v, err=%v", ans, err)
 	}
-	// RDATA rusak harus error: magic salah, byte[4] != 0, panjang
-	// tidak cocok, byte[7] != 1, terlalu pendek.
+	// RDATA rusak tidak lagi error di DecodePayload (fix2): cek ketat
+	// gagal -> dicatat lalu dipakai mentah sebagai payload. Decoder
+	// ketatnya sendiri (decodeServiceBindingPayload) tetap menolak
+	// input ini — diuji di internal/dns.
+	// Kasus rusak: magic salah, byte[4] != 0, panjang tidak cocok,
+	// byte[7] != 1, terlalu pendek.
 	badCases := [][]byte{
 		{0, 0, 1, 1, 0, 0, 1, 1}, // magic salah
 		{0, 0, 1, 0, 1, 0, 1, 1}, // byte[4] != 0
@@ -505,8 +509,12 @@ func TestDecodeServiceBinding(t *testing.T) {
 		{0, 0, 1, 0, 0, 0},       // terlalu pendek (< 8)
 	}
 	for i, bad := range badCases {
-		if _, err := dns.DecodePayload(dns.RR{Name: domain, Type: dns.RRTypeSVCB, Data: bad}); err == nil {
-			t.Fatalf("SVCB rusak #%d harus error", i)
+		got, err := dns.DecodePayload(dns.RR{Name: domain, Type: dns.RRTypeSVCB, Data: bad})
+		if err != nil {
+			t.Fatalf("SVCB rusak #%d harus fallback mentah, dapat error %v", i, err)
+		}
+		if !bytes.Equal(got, bad) {
+			t.Fatalf("SVCB rusak #%d fallback = %v, want %v", i, got, bad)
 		}
 	}
 	// decodeAnswerPackets juga mengurai SVCB.

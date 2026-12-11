@@ -68,6 +68,9 @@ func setLogger(l Logger) {
 		// Teruskan logger ke handshake Noise agar echo server dan
 		// alasan gagal handshake muncul di tab LOG (fix1).
 		noise.SetHandshakeLogFunc(logf)
+		// Teruskan logger ke decoder DNS agar RDATA service-binding
+		// yang gagal cek ketat muncul di tab LOG (fix2).
+		dns.SetDecodeLogFunc(logf)
 	}
 }
 
