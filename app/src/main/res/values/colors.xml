@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mode terang. Nilainya harus sama dengan palet LIGHT di Theme.kt. -->
+<resources>
+    <color name="wanz_bg">#FFFFFF</color>
+    <color name="wanz_field">#FFFFFF</color>
+    <color name="wanz_icon_bg">#15171A</color>
+    <!-- Dialog memakai palet eksplisit, bukan mode sistem: pilihan tema
+         aplikasi tidak selalu sama dengan mode sistem. -->
+    <color name="dlg_light_bg">#FFFFFF</color>
+    <color name="dlg_light_ink">#1B1B1B</color>
+    <color name="dlg_light_muted">#5A6167</color>
+    <color name="dlg_light_accent">#2E7D32</color>
+    <color name="dlg_light_hair">#E2E6E4</color>
+    <color name="dlg_dark_bg">#1E2328</color>
+    <color name="dlg_dark_ink">#FFFFFF</color>
+    <color name="dlg_dark_muted">#AEB6BD</color>
+    <color name="dlg_dark_accent">#4CAF50</color>
+    <color name="dlg_dark_hair">#2E363D</color>
+</resources>
