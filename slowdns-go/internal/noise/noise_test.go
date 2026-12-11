@@ -1,15 +1,20 @@
-// Tes tahap 2: cabang echo handshake HC (SLOWDNS-DEEP-DIVE.md section 3.3)
-// - echo prologue polos / kosong -> sesi polos
-// - echo "dnstt-hc-only/1:" tanpa material -> konfirmasi 19 byte lalu sesi polos
-// - echo "hc-release/2:" tanpa material -> ErrHCAuthRequired
-// - echo lain -> "unexpected server payload"
-// - echo hc-release dengan material -> autentikasi HC-release
+// Tes tahap 2 + fix1: cabang echo handshake HC (SLOWDNS-DEEP-DIVE.md section 3.3)
+//   - echo prologue polos / kosong -> sesi polos
+//   - echo "dnstt-hc-only/1:" (dengan atau tanpa sufiks prologue) tanpa
+//     material -> konfirmasi 19 byte lalu sesi polos
+//   - echo "hc-release/2:" (dengan atau tanpa sufiks prologue) tanpa
+//     material -> konfirmasi 19 byte yang sama lalu sesi polos (fix1;
+//     dulu ErrHCAuthRequired)
+//   - echo lain -> "unexpected server payload"
+//   - echo hc-release dengan material -> autentikasi HC-release
+//   - echo handshake dicatat lewat hook log (len + hex)
 package noise
 
 import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -100,6 +105,33 @@ func testClientPingPong(t *testing.T, cli io.ReadWriteCloser) {
 	if string(buf) != "pong" {
 		t.Fatalf("klien terima %q, want %q", buf, "pong")
 	}
+}
+
+// readHCConfirmation membaca konfirmasi 19 byte dari klien, memeriksa
+// bentuk dan isinya ({0x01} terenkripsi Noise, AD {0x01}), lalu
+// mengembalikan socket server siap ping/pong. Dipakai tes jalur
+// hc-only/hc-release tanpa material. Mengembalikan error (bukan
+// t.Fatal) karena dipanggil dari goroutine server.
+func readHCConfirmation(conn net.Conn, recv, send *noise.CipherState) (*socket, error) {
+	var prefix [2]byte
+	if _, err := io.ReadFull(conn, prefix[:]); err != nil {
+		return nil, fmt.Errorf("baca prefiks konfirmasi: %v", err)
+	}
+	if n := int(binary.BigEndian.Uint16(prefix[:])); n != 17 {
+		return nil, fmt.Errorf("prefiks panjang konfirmasi = %d, want 17", n)
+	}
+	ct := make([]byte, 17)
+	if _, err := io.ReadFull(conn, ct); err != nil {
+		return nil, fmt.Errorf("baca ciphertext konfirmasi: %v", err)
+	}
+	pt, err := recv.Decrypt(nil, []byte{0x01}, ct)
+	if err != nil {
+		return nil, fmt.Errorf("dekripsi konfirmasi: %v", err)
+	}
+	if !bytes.Equal(pt, []byte{0x01}) {
+		return nil, fmt.Errorf("konfirmasi terdekripsi = %x, want 01", pt)
+	}
+	return newSocket(conn, recv, send), nil
 }
 
 func TestHCOnlyConfirmation(t *testing.T) {
@@ -236,7 +268,7 @@ func TestWriteHCOnlyConfirmationShape(t *testing.T) {
 	}
 }
 
-func TestHCReleaseWithoutMaterial(t *testing.T) {
+func TestHCReleaseWithoutMaterialContinuesPlain(t *testing.T) {
 	priv, pub := testKeypair(t)
 	c1, c2 := testPipeWithTimeout(t)
 	defer c1.Close()
@@ -247,16 +279,151 @@ func TestHCReleaseWithoutMaterial(t *testing.T) {
 
 	srvCh := make(chan error, 1)
 	go func() {
-		_, _, err := testServerHandshake(t, c2, priv, prologue, []byte(echo))
-		srvCh <- err
+		recv, send, err := testServerHandshake(t, c2, priv, prologue, []byte(echo))
+		if err != nil {
+			srvCh <- err
+			return
+		}
+		// Fix1: tanpa material, echo hc-release dijawab konfirmasi
+		// 19 byte yang sama seperti jalur hc-only, lalu sesi polos
+		// jalan dua arah (bukan ErrHCAuthRequired).
+		srv, err := readHCConfirmation(c2, recv, send)
+		if err != nil {
+			srvCh <- err
+			return
+		}
+		defer srv.Close()
+		testServerPingPong(t, srv, srvCh)
 	}()
 
-	_, err := NewHCOnlyClient(c1, pub)
-	if !errors.Is(err, ErrHCAuthRequired) {
-		t.Fatalf("echo hc-release tanpa material: err = %v, want ErrHCAuthRequired", err)
+	cli, err := NewHCOnlyClient(c1, pub)
+	if err != nil {
+		t.Fatalf("NewHCOnlyClient (echo hc-release tanpa material): %v", err)
 	}
+	defer cli.Close()
+	testClientPingPong(t, cli)
 	if err := <-srvCh; err != nil {
 		t.Fatalf("server: %v", err)
+	}
+}
+
+func TestHCOnlyBareEchoAccepted(t *testing.T) {
+	priv, pub := testKeypair(t)
+	c1, c2 := testPipeWithTimeout(t)
+	defer c1.Close()
+	defer c2.Close()
+
+	// Prologue klien klasik; server meng-echo "dnstt-hc-only/1:"
+	// TANPA sufiks prologue (prologue server kosong — DEEP-DIVE §3.3.6).
+	const prologue = "dnstt 2020-04-13"
+
+	srvCh := make(chan error, 1)
+	go func() {
+		recv, send, err := testServerHandshake(t, c2, priv, prologue, []byte(hcOnlyPrefix))
+		if err != nil {
+			srvCh <- err
+			return
+		}
+		srv, err := readHCConfirmation(c2, recv, send)
+		if err != nil {
+			srvCh <- err
+			return
+		}
+		defer srv.Close()
+		testServerPingPong(t, srv, srvCh)
+	}()
+
+	cli, err := NewClient(c1, pub)
+	if err != nil {
+		t.Fatalf("NewClient (echo hc-only telanjang): %v", err)
+	}
+	defer cli.Close()
+	testClientPingPong(t, cli)
+	if err := <-srvCh; err != nil {
+		t.Fatalf("server: %v", err)
+	}
+}
+
+func TestHCReleaseBareEchoAccepted(t *testing.T) {
+	priv, pub := testKeypair(t)
+	c1, c2 := testPipeWithTimeout(t)
+	defer c1.Close()
+	defer c2.Close()
+
+	// Prologue klien klasik; server meng-echo "hc-release/2:"
+	// TANPA sufiks prologue.
+	const prologue = "dnstt 2020-04-13"
+
+	srvCh := make(chan error, 1)
+	go func() {
+		recv, send, err := testServerHandshake(t, c2, priv, prologue, []byte(hcReleasePrefix))
+		if err != nil {
+			srvCh <- err
+			return
+		}
+		srv, err := readHCConfirmation(c2, recv, send)
+		if err != nil {
+			srvCh <- err
+			return
+		}
+		defer srv.Close()
+		testServerPingPong(t, srv, srvCh)
+	}()
+
+	cli, err := NewClient(c1, pub)
+	if err != nil {
+		t.Fatalf("NewClient (echo hc-release telanjang): %v", err)
+	}
+	defer cli.Close()
+	testClientPingPong(t, cli)
+	if err := <-srvCh; err != nil {
+		t.Fatalf("server: %v", err)
+	}
+}
+
+func TestHandshakeEchoLogged(t *testing.T) {
+	priv, pub := testKeypair(t)
+	c1, c2 := testPipeWithTimeout(t)
+	defer c1.Close()
+	defer c2.Close()
+
+	var lines []string
+	SetHandshakeLogFunc(func(format string, args ...interface{}) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
+	defer SetHandshakeLogFunc(nil)
+
+	const prologue = "dnstt 2020-04-13"
+
+	srvCh := make(chan error, 1)
+	go func() {
+		recv, send, err := testServerHandshake(t, c2, priv, prologue, []byte(prologue))
+		if err != nil {
+			srvCh <- err
+			return
+		}
+		srv := newSocket(c2, recv, send)
+		defer srv.Close()
+		testServerPingPong(t, srv, srvCh)
+	}()
+
+	cli, err := NewClient(c1, pub)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cli.Close()
+	testClientPingPong(t, cli)
+	if err := <-srvCh; err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	found := false
+	for _, ln := range lines {
+		if strings.Contains(ln, "echo handshake server") && strings.Contains(ln, "hex=") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("baris log echo tidak ditemukan, lines = %v", lines)
 	}
 }
 

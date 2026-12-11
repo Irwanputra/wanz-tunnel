@@ -53,15 +53,15 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wanz-tunnel-2.9.20-myport-apk
+          name: wanz-tunnel-2.9.20-myport-fix1-apk
           path: app/build/outputs/apk/full/debug/*.apk
       - name: Commit APK back to repo
         if: success() && github.ref == 'refs/heads/main'
         run: |
           mkdir -p deliverables
-          cp app/build/outputs/apk/full/debug/app-full-debug.apk deliverables/WanzTunnel-2.9.20-myport.apk
+          cp app/build/outputs/apk/full/debug/app-full-debug.apk deliverables/WanzTunnel-2.9.20-myport-fix1.apk
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add deliverables/WanzTunnel-2.9.20-myport.apk
-          git commit -m "deliverables: Wanz Tunnel 2.9.20-myport APK [skip ci]" || echo "nothing to commit"
+          git add deliverables/WanzTunnel-2.9.20-myport-fix1.apk
+          git commit -m "deliverables: Wanz Tunnel 2.9.20-myport-fix1 APK [skip ci]" || echo "nothing to commit"
           git push

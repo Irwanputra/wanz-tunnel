@@ -25,11 +25,41 @@ import (
 const KeyLen = 32
 
 // ErrHCAuthRequired adalah error sentinel: server meng-echo
-// "hc-release/2:"+prologue tetapi klien tidak punya material HC-auth,
-// jadi sesi ini tidak bisa lanjut. Pemanggil sebaiknya melewati kandidat
-// ini (skip ke tipe record berikutnya) dengan log yang jelas, bukan
-// menganggapnya kegagalan fatal.
+// "hc-release/2:"+prologue tetapi klien tidak punya material HC-auth.
+// DIRETENSI untuk kompatibilitas, tetapi newClientWithMaterial TIDAK LAGI
+// mengembalikannya untuk klien tanpa material: sejak fix1, echo hc-release
+// dijawab konfirmasi 19 byte yang sama seperti jalur hc-only, lalu sesi
+// dilanjutkan sebagai sesi polos (SLOWDNS-DEEP-DIVE.md section 3.3).
+// JANGAN pernah memakai seed/sertifikat ePro sebagai material.
 var ErrHCAuthRequired = errors.New("server membutuhkan HC-auth (hc-release) tetapi klien tidak punya material HC-auth")
+
+// handshakeLogFunc, bila di-set, menerima baris log handshake Noise
+// (dipakai slowdns.go agar echo server dan alasan gagal handshake muncul
+// di tab LOG aplikasi). Default nil = diam; tes boleh meng-override.
+var handshakeLogFunc func(format string, args ...interface{})
+
+// SetHandshakeLogFunc mendaftarkan fungsi log untuk handshake Noise.
+func SetHandshakeLogFunc(f func(string, ...interface{})) {
+	handshakeLogFunc = f
+}
+
+// noiseLogf menulis satu baris log handshake bila hook terpasang.
+func noiseLogf(format string, args ...interface{}) {
+	if handshakeLogFunc != nil {
+		handshakeLogFunc(format, args...)
+	}
+}
+
+// echoHexPreview mengembalikan hex dari maks 64 byte pertama payload
+// (untuk log; payload handshake hanya berisi prologue/echo server,
+// bukan kredensial).
+func echoHexPreview(payload []byte) string {
+	n := len(payload)
+	if n > 64 {
+		n = 64
+	}
+	return hex.EncodeToString(payload[:n])
+}
 
 // Prefiks prologue HC (SLOWDNS-DEEP-DIVE.md section 3.3).
 const (
@@ -173,9 +203,11 @@ func NewClient(rwc io.ReadWriteCloser, serverPubkey []byte) (io.ReadWriteCloser,
 // NewClientWithPrologue sama dengan NewClient tetapi dengan prologue Noise
 // yang dipilih pemanggil (mis. "dnstt-txt-short/1" untuk mode ST).
 // Echo handshake server ditangani newClientWithMaterial (tanpa material:
-// echo prologue polos/kosong -> sesi polos; echo "dnstt-hc-only/1:" ->
-// konfirmasi 19 byte lalu sesi polos; echo "hc-release/2:" ->
-// ErrHCAuthRequired).
+// echo prologue polos/kosong -> sesi polos; echo "dnstt-hc-only/1:"
+// dengan ATAU tanpa sufiks prologue -> konfirmasi 19 byte lalu sesi
+// polos; echo "hc-release/2:" dengan ATAU tanpa sufiks prologue ->
+// konfirmasi 19 byte yang sama lalu sesi polos (fix1: dulu
+// ErrHCAuthRequired); echo lain -> "unexpected server payload").
 func NewClientWithPrologue(rwc io.ReadWriteCloser, serverPubkey []byte, prologue string) (io.ReadWriteCloser, error) {
 	return newClientWithMaterial(rwc, serverPubkey, prologue, nil)
 }
@@ -220,16 +252,21 @@ func writeHCOnlyConfirmation(w io.Writer, sendCipher *noise.CipherState) error {
 // handshake-nya. Cabang yang ditangani (tanpa material):
 //   - payload kosong (server dnstt upstream) -> sesi polos.
 //   - payload == prologue -> sesi polos, tanpa HC-auth.
-//   - payload == "dnstt-hc-only/1:"+prologue -> kirim konfirmasi 19 byte
-//     lalu sesi polos.
-//   - payload == "hc-release/2:"+prologue -> ErrHCAuthRequired.
-//   - payload lain -> error `unexpected server payload`.
+//   - payload == "dnstt-hc-only/1:" (+ prologue, boleh tidak ada) ->
+//     kirim konfirmasi 19 byte lalu sesi polos.
+//   - payload == "hc-release/2:" (+ prologue, boleh tidak ada) ->
+//     kirim konfirmasi 19 byte yang sama lalu sesi polos (fix1; dulu
+//     ErrHCAuthRequired).
+//   - payload lain -> error `unexpected server payload` (berisi
+//     panjang + hex 64 byte pertama payload).
 //
-// Dengan material, prologue yang dikirim adalah
-// "hc-release/2:"+prologue; echo yang sama memicu authenticateHCRelease
-// (hcauth.AuthenticateClient); echo lain mengembalikan (nil, nil)
-// diam-diam (semantik ePro: pemanggil lanjut ke kandidat berikutnya,
-// jadi pemanggil HARUS memeriksa nil sebelum memakai koneksi).
+// Echo server yang diterima selalu dicatat lewat hook log (bila
+// terpasang) agar terlihat di tab LOG aplikasi. Dengan material,
+// prologue yang dikirim adalah "hc-release/2:"+prologue; echo yang
+// sama memicu authenticateHCRelease (hcauth.AuthenticateClient); echo
+// lain mengembalikan (nil, nil) diam-diam (semantik ePro: pemanggil
+// lanjut ke kandidat berikutnya, jadi pemanggil HARUS memeriksa nil
+// sebelum memakai koneksi).
 func newClientWithMaterial(rwc io.ReadWriteCloser, serverPubkey []byte, prologue string, material []byte) (io.ReadWriteCloser, error) {
 	effectivePrologue := prologue
 	if len(material) > 0 {
@@ -263,21 +300,43 @@ func newClientWithMaterial(rwc io.ReadWriteCloser, serverPubkey []byte, prologue
 		return nil, err
 	}
 
+	// Diagnosabilitas (fix1): catat echo server apa adanya (panjang +
+	// hex 64 byte pertama) lewat hook log, supaya tes berikutnya tidak
+	// buta bila handshake gagal. Berlaku untuk jalur dengan maupun
+	// tanpa material.
+	if len(payload) > 0 {
+		noiseLogf("SlowDNS: echo handshake server • len=%d • hex=%s", len(payload), echoHexPreview(payload))
+	}
+
 	// Tanpa material: echo prologue polos atau kosong -> sesi polos.
 	if len(material) == 0 {
 		switch {
 		case len(payload) == 0 || bytes.Equal(payload, []byte(effectivePrologue)):
 			// Sesi polos, tanpa HC-auth.
-		case bytes.Equal(payload, []byte(hcOnlyPrefix+effectivePrologue)):
-			// Server menuntut pengakuan mode HC-only: kirim
+		case bytes.Equal(payload, []byte(hcOnlyPrefix)) || bytes.Equal(payload, []byte(hcOnlyPrefix+effectivePrologue)):
+			// Server menuntut pengakuan mode HC-only. Sufiks prologue
+			// boleh tidak ada: prologue server sendiri bisa kosong
+			// (SLOWDNS-DEEP-DIVE.md section 3.3.6), jadi echo
+			// telanjang "dnstt-hc-only/1:" juga diterima. Kirim
 			// konfirmasi 19 byte, lalu sesi polos.
 			if err := writeHCOnlyConfirmation(rwc, sendCipher); err != nil {
 				return nil, err
 			}
-		case bytes.Equal(payload, []byte(hcReleasePrefix+effectivePrologue)):
-			return nil, ErrHCAuthRequired
+			noiseLogf("SlowDNS: echo hc-only diterima, konfirmasi 19 byte dikirim, lanjut sesi polos")
+		case bytes.Equal(payload, []byte(hcReleasePrefix)) || bytes.Equal(payload, []byte(hcReleasePrefix+effectivePrologue)):
+			// Server menuntut HC-release tetapi klien tanpa material:
+			// JANGAN hard-fail (dulu: ErrHCAuthRequired). Kirim
+			// konfirmasi 19 byte yang sama seperti jalur hc-only
+			// lalu lanjutkan sebagai sesi polos — klien tanpa
+			// material yang mengonfirmasi tetap dilayani sebagai
+			// sesi polos (SLOWDNS-DEEP-DIVE.md section 3.3).
+			// JANGAN pernah memakai seed/sertifikat ePro di sini.
+			if err := writeHCOnlyConfirmation(rwc, sendCipher); err != nil {
+				return nil, err
+			}
+			noiseLogf("SlowDNS: echo hc-release diterima, konfirmasi 19 byte dikirim, lanjut sesi polos (tanpa HC-auth)")
 		default:
-			return nil, errors.New("unexpected server payload")
+			return nil, fmt.Errorf("unexpected server payload (len=%d, hex=%s)", len(payload), echoHexPreview(payload))
 		}
 		return newSocket(rwc, recvCipher, sendCipher), nil
 	}
@@ -321,10 +380,11 @@ func NewLimitClient(rwc io.ReadWriteCloser, serverPubkey []byte) (io.ReadWriteCl
 
 // NewHCOnlyClient adalah NewClient dengan prologue mode HC-only
 // ("dnstt-hc-only/1") - hasil bedah HTTP Custom 8.1.15. Echo handshake
-// server ditangani di dalam: echo "dnstt-hc-only/1:" dijawab konfirmasi
-// 19 byte lalu sesi polos; echo "hc-release/2:" mengembalikan
-// ErrHCAuthRequired (klien tanpa material). Untuk klien DENGAN material
-// HC-auth (milik pengguna sendiri), pakai NewHCOnlyClientWithMaterial.
+// server ditangani di dalam: echo "dnstt-hc-only/1:" (dengan atau tanpa
+// sufiks prologue) dijawab konfirmasi 19 byte lalu sesi polos; echo
+// "hc-release/2:" dijawab konfirmasi yang sama lalu sesi polos (fix1).
+// Untuk klien DENGAN material HC-auth (milik pengguna sendiri), pakai
+// NewHCOnlyClientWithMaterial.
 func NewHCOnlyClient(rwc io.ReadWriteCloser, serverPubkey []byte) (io.ReadWriteCloser, error) {
 	return NewClientWithPrologue(rwc, serverPubkey, "dnstt-hc-only/1")
 }

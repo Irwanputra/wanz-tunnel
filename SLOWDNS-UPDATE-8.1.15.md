@@ -378,3 +378,34 @@ dibersihkan; persetujuan aksi build **disetujui** kali ini):
   di-commit, sesuai instruksi)
 - Laporan bedah total: `~/workspace/http-custom-8.1.15/SLOWDNS-DEEP-DIVE.md`
 - Laporan ini: `~/workspace/Opencode/wanz-tunnel/SLOWDNS-UPDATE-8.1.15.md`
+
+## Fix1 — handshake HC-auth dilunakkan + echo masuk LOG (2026-12-12)
+
+Tes HP myport 2.9.20 (02:47–02:48 WIB, tipe manual RX, domain
+hc-id3-1forcr.zivpn.site) gagal dengan pola yang sama seperti AUTO:
+kalibrasi QNAME/EDNS0 gagal → MTU 127 → begin session → sesi mati
+tanpa "SlowDNS siap". Jadi kalibrasi AUTO bukan penyebab utama;
+tersangka utama adalah handshake Noise: server ePro baru menuntut
+HC-auth yang tidak terpenuhi (diagnosis:
+`SLOWDNS-DIAGNOSIS-2026-12-12.md` #1).
+
+Perubahan (`slowdns-go/internal/noise/noise.go`, `slowdns.go`):
+- Echo `dnstt-hc-only/1:` diterima DENGAN atau TANPA sufiks prologue
+  (prologue server bisa kosong) → konfirmasi 19 byte, lanjut sesi polos.
+- Echo `hc-release/2:` (dengan atau tanpa sufiks) TIDAK LAGI
+  mengembalikan `ErrHCAuthRequired` → konfirmasi 19 byte yang sama,
+  lanjut sesi polos. Sentinel dipertahankan untuk kompatibilitas.
+  TIDAK ADA seed/sertifikat/offer ePro yang disalin/dipakai.
+- Echo handshake yang diterima dicatat ke tab LOG (panjang + hex
+  64 byte pertama) lewat hook `noise.SetHandshakeLogFunc`, dan alasan
+  gagal membuka sesi dicatat juga (`SlowDNS: gagal membuka sesi: ...`
+  di `run()`), karena sebelumnya error hanya muncul di baris status
+  `Gagal: ...`.
+- Yang lain tidak berubah: jalur manual RX, fallback kalibrasi,
+  parameter KCP/smux.
+
+Tes: `go vet` + `go test ./...` lolos (73 tes; baru:
+`TestHCReleaseWithoutMaterialContinuesPlain`,
+`TestHCOnlyBareEchoAccepted`, `TestHCReleaseBareEchoAccepted`,
+`TestHandshakeEchoLogged`). Design gate 0. Versi tetap 2.9.20/34;
+APK fix1: `WanzTunnel-2.9.20-myport-fix1.apk`.

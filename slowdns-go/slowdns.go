@@ -65,6 +65,9 @@ var (
 func setLogger(l Logger) {
 	if l != nil {
 		logger.Store(l)
+		// Teruskan logger ke handshake Noise agar echo server dan
+		// alasan gagal handshake muncul di tab LOG (fix1).
+		noise.SetHandshakeLogFunc(logf)
 	}
 }
 
@@ -456,6 +459,11 @@ func (t *tunnel) run(pubkey []byte, domain dns.Name, qtype uint16, isAuto, stMod
 		t.mu.Unlock()
 	}
 	if firstErr != nil {
+		// Diagnosabilitas (fix1): alasan gagal (termasuk gagal
+		// handshake Noise / smux) ditulis ke tab LOG juga — dulu
+		// error ini hanya muncul di baris status "Gagal: ..."
+		// sehingga tes berikutnya buta.
+		logf("SlowDNS: gagal membuka sesi: %v", firstErr)
 		return firstErr
 	}
 
