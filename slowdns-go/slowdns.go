@@ -418,7 +418,14 @@ func (t *tunnel) run(pubkey []byte, domain dns.Name, qtype uint16, isAuto, stMod
 	// Mode AUTO: kalibrasi tipe record yang lolos resolver/server.
 	// Urutan baru (SLOWDNS-DIFF.md D1): NULL, TXT, ST, SVCB, HTTPS.
 	if isAuto {
-		qtype, stMode = calibrateQType(spec, domain, 1200*time.Millisecond, logf)
+		// fix3: kalibrasi gagal total (tidak ada tipe yang melayani)
+		// membuat run() gagal cepat dengan alasan jelas, bukan
+		// memilih tipe mati lalu menggantung di WaitReady.
+		var err error
+		qtype, stMode, err = calibrateQType(spec, domain, pubkey, 1200*time.Millisecond, logf)
+		if err != nil {
+			return err
+		}
 		name := typeName(qtype)
 		if stMode {
 			name = "ST"

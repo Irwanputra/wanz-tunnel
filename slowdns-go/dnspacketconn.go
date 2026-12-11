@@ -433,6 +433,34 @@ func parsePackets(payload []byte) [][]byte {
 	return out
 }
 
+// parsePacketsStrict sama dengan parsePackets tetapi hanya berhasil bila
+// SELURUH payload habis terpakai oleh paket-paket lengkap ber-prefiks
+// panjang 2 byte; bila ada sisa/truncation, mengembalikan nil. Dipakai
+// untuk tipe service-binding (DNSKEY/SVCB/HTTPS, fix3): upstream dnstt
+// membingkai SEMUA data downstream sebagai aliran paket ber-prefiks
+// panjang, dan HC memecahnya lewat nextPacket setelah decode — tetapi
+// server ePro ini juga mengirim ack kosong 8 byte (`00 01 00 ff 00 00
+// 01 01`) yang BUKAN aliran ber-prefiks; strict-parse membedakan
+// keduanya (aliran valid -> dipecah; ack/blob mentah -> fallback satu
+// paket utuh di pemanggil, bukan paket parsial yang salah).
+func parsePacketsStrict(payload []byte) [][]byte {
+	if len(payload) == 0 {
+		return nil
+	}
+	packets := parsePackets(payload)
+	if len(packets) == 0 {
+		return nil
+	}
+	used := 0
+	for _, p := range packets {
+		used += 2 + len(p)
+	}
+	if used != len(payload) {
+		return nil
+	}
+	return packets
+}
+
 // nameLabels membaca nama DNS tak-terkompresi dari RDATA. Pointer kompresi
 // tidak didukung (server dnstt/ePro menulis nama apa adanya).
 func nameLabels(rdata []byte) ([][]byte, bool) {
@@ -509,8 +537,16 @@ func decodeAnswerPackets(answer dns.RR, domain dns.Name, logf func(string, ...in
 			return payloadFromName(answer.Data[6:], domain)
 		}
 	case dns.RRTypeDNSKEY, dns.RRTypeSVCB, dns.RRTypeHTTPS:
-		// Muatan DNSKEY/SVCB/HTTPS bukan aliran paket ber-prefiks
-		// panjang: satu record = satu paket downstream.
+		// Muatan DNSKEY/SVCB/HTTPS (fix3): downstream dnstt adalah
+		// aliran paket ber-prefiks panjang 2 byte (HC memecahnya
+		// lewat nextPacket setelah decode), jadi coba pecah dulu
+		// secara ketat; bila payload BUKAN aliran ber-prefiks yang
+		// utuh (mis. ack kosong 8 byte server `00 01 00 ff 00 00 01
+		// 01`, atau satu segmen KCP mentah tanpa prefiks), pakai
+		// seluruh payload sebagai satu paket seperti sebelumnya.
+		// Tanpa pemecahan ini, blob aliran yang disuapkan utuh ke
+		// KCP akan dibuang diam-diam (2 byte pertama = panjang,
+		// bukan conv KCP) sehingga data tidak pernah mengalir.
 		payload, err := dns.DecodePayload(answer)
 		if err != nil {
 			logf("SlowDNS: RDATA %s tidak valid: %v", typeName(answer.Type), err)
@@ -518,6 +554,9 @@ func decodeAnswerPackets(answer dns.RR, domain dns.Name, logf func(string, ...in
 		}
 		if len(payload) == 0 {
 			return nil
+		}
+		if packets := parsePacketsStrict(payload); packets != nil {
+			return packets
 		}
 		return [][]byte{payload}
 	case rrTypeBX, rrTypeHC, rrTypeLC:
@@ -852,18 +891,35 @@ func probeQTypeSpec(spec resolverSpec, domain dns.Name, qtype uint16, timeout ti
 // sehingga sampel 16 KiB tidak terkumpul). Mengembalikan tipe kawat
 // yang lolos plus apakah kandidat itu memakai mode Short TXT (ST memakai
 // kawat TXT yang sama dengan TXT biasa).
-func calibrateQType(spec resolverSpec, domain dns.Name, timeout time.Duration, logf func(string, ...interface{})) (uint16, bool) {
+//
+// Sejak fix3, bila pubkey tersedia, selectAutomaticRecord mencoba dulu
+// race terautentikasi (sesi Noise sungguhan per kandidat). Bila race
+// itu DAN race goodput mentah sama-sama gagal, calibrateQType TIDAK
+// lagi jatuh ke probe liveness coin-flip: ia mengembalikan error yang
+// jelas ("tidak ada tipe yang melayani") supaya run() gagal cepat
+// dengan alasan yang terlihat di LOG/baris status, bukan memilih tipe
+// mati (ST) lalu menggantung 20 detik di WaitReady. Jalur liveness
+// hanya dipertahankan bila pubkey kosong (profil tanpa pubkey).
+func calibrateQType(spec resolverSpec, domain dns.Name, pubkey []byte, timeout time.Duration, logf func(string, ...interface{})) (uint16, bool, error) {
 	if logf == nil {
 		logf = func(string, ...interface{}) {}
 	}
-	if wire, st, ok := selectAutomaticRecord(spec, domain, timeout, false, logf); ok {
-		return wire, st
+	if wire, st, ok := selectAutomaticRecord(spec, domain, pubkey, timeout, false, logf); ok {
+		return wire, st, nil
+	}
+	if len(pubkey) > 0 {
+		// Race terautentikasi + race goodput mentah sudah dicoba di
+		// selectAutomaticRecord dan keduanya gagal: tidak ada tipe
+		// yang terbukti melayani. Jangan coin-flip ST (fix3).
+		err := fmt.Errorf("kalibrasi AUTO gagal: tidak ada tipe record yang melayani (handshake terautentikasi gagal untuk semua tipe dan probe goodput tidak menghasilkan pemenang)")
+		logf("SlowDNS: %v", err)
+		return 0, false, err
 	}
 	for _, cand := range autoCandidates {
 		logf("SlowDNS: kalibrasi tipe %s…", candidateName(cand))
 		if probeQTypeSpec(spec, domain, cand.qtype, timeout) {
-			return cand.qtype, cand.shortTXT
+			return cand.qtype, cand.shortTXT, nil
 		}
 	}
-	return rrTypeNULL, false
+	return rrTypeNULL, false, nil
 }

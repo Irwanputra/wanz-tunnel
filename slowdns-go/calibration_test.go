@@ -5,6 +5,7 @@ package slowdns
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -503,5 +504,94 @@ func TestCalibrationRaceSampleBudget(t *testing.T) {
 	}
 	if total != calibrationMaxSamplesPerSearch {
 		t.Fatalf("total sampel race = %d, want %d (maks per search)", total, calibrationMaxSamplesPerSearch)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Kalibrasi terautentikasi (fix3) — semua tes memakai prober stub, tanpa
+// jaringan (handshake Noise sungguhan tidak bisa jalan di VM ini karena
+// kirim UDP dari socket belum connect() diblokir).
+// ---------------------------------------------------------------------------
+
+// errTestAuthFail adalah error stub untuk prober terautentikasi yang gagal.
+var errTestAuthFail = errors.New("handshake gagal (stub)")
+
+func TestSelectAuthenticatedWinnerNoHandshakeNoWinner(t *testing.T) {
+	// Kandidat tanpa handshake yang selesai tidak bisa menang — tidak
+	// ada coin-flip ke ST.
+	results := []authenticatedProbeResult{
+		{cand: autoCandidate{code: dns.RRTypeHTTPS, qtype: dns.RRTypeHTTPS}, err: errTestAuthFail},
+		{cand: autoCandidate{code: payloadTypeST, qtype: dns.RRTypeTXT, shortTXT: true}, err: errTestAuthFail},
+	}
+	if _, ok := selectAuthenticatedWinner(results); ok {
+		t.Fatal("tanpa handshake yang selesai tidak boleh ada pemenang")
+	}
+	if _, ok := selectAuthenticatedWinner(nil); ok {
+		t.Fatal("hasil kosong tidak boleh ada pemenang")
+	}
+}
+
+func TestSelectAuthenticatedWinnerRXBeatsST(t *testing.T) {
+	// RX handshake OK (byte mengalir), ST handshake gagal: ST tidak
+	// boleh menang.
+	results := []authenticatedProbeResult{
+		{cand: autoCandidate{code: payloadTypeST, qtype: dns.RRTypeTXT, shortTXT: true}, err: errTestAuthFail},
+		{cand: autoCandidate{code: dns.RRTypeHTTPS, qtype: dns.RRTypeHTTPS}, handshakeOK: true, handshakeDur: 300 * time.Millisecond, bytesRead: 120},
+	}
+	winner, ok := selectAuthenticatedWinner(results)
+	if !ok {
+		t.Fatal("RX handshake OK harus menang")
+	}
+	if winner.code != dns.RRTypeHTTPS {
+		t.Fatalf("pemenang = %s, want RX", candidateName(winner))
+	}
+}
+
+func TestSelectAuthenticatedWinnerBytesThenSpeed(t *testing.T) {
+	// Dua handshake OK: byte terbanyak menang; seri byte -> tercepat menang.
+	results := []authenticatedProbeResult{
+		{cand: autoCandidate{code: dns.RRTypeSVCB, qtype: dns.RRTypeSVCB}, handshakeOK: true, handshakeDur: 100 * time.Millisecond, bytesRead: 50},
+		{cand: autoCandidate{code: dns.RRTypeHTTPS, qtype: dns.RRTypeHTTPS}, handshakeOK: true, handshakeDur: 400 * time.Millisecond, bytesRead: 200},
+	}
+	winner, ok := selectAuthenticatedWinner(results)
+	if !ok || winner.code != dns.RRTypeHTTPS {
+		t.Fatalf("pemenang = %v, ok=%v, want RX (byte terbanyak)", candidateName(winner), ok)
+	}
+	tie := []authenticatedProbeResult{
+		{cand: autoCandidate{code: dns.RRTypeSVCB, qtype: dns.RRTypeSVCB}, handshakeOK: true, handshakeDur: 100 * time.Millisecond, bytesRead: 0},
+		{cand: autoCandidate{code: dns.RRTypeHTTPS, qtype: dns.RRTypeHTTPS}, handshakeOK: true, handshakeDur: 400 * time.Millisecond, bytesRead: 0},
+	}
+	winner, ok = selectAuthenticatedWinner(tie)
+	if !ok || winner.code != dns.RRTypeSVCB {
+		t.Fatalf("pemenang seri byte = %v, ok=%v, want VX (tercepat)", candidateName(winner), ok)
+	}
+}
+
+func TestRaceAuthenticatedCandidatesStub(t *testing.T) {
+	// Race paralel dengan prober stub: RX melayani, ST tidak.
+	probe := func(ctx context.Context, cand autoCandidate) authenticatedProbeResult {
+		if cand.code == dns.RRTypeHTTPS {
+			return authenticatedProbeResult{cand: cand, handshakeOK: true, handshakeDur: 200 * time.Millisecond, bytesRead: 96}
+		}
+		return authenticatedProbeResult{cand: cand, err: errTestAuthFail}
+	}
+	cands := []autoCandidate{
+		{code: dns.RRTypeHTTPS, qtype: dns.RRTypeHTTPS},
+		{code: payloadTypeST, qtype: dns.RRTypeTXT, shortTXT: true},
+		{code: dns.RRTypeNULL, qtype: rrTypeNULL},
+	}
+	winner, ok := raceAuthenticatedCandidates(context.Background(), cands, probe, nil)
+	if !ok {
+		t.Fatal("race stub dengan RX melayani harus menghasilkan pemenang")
+	}
+	if winner.code != dns.RRTypeHTTPS {
+		t.Fatalf("pemenang race = %s, want RX", candidateName(winner))
+	}
+	// Semua gagal -> tidak ada pemenang.
+	probeFail := func(ctx context.Context, cand autoCandidate) authenticatedProbeResult {
+		return authenticatedProbeResult{cand: cand, err: errTestAuthFail}
+	}
+	if _, ok := raceAuthenticatedCandidates(context.Background(), cands, probeFail, nil); ok {
+		t.Fatal("race stub semua gagal tidak boleh menghasilkan pemenang")
 	}
 }

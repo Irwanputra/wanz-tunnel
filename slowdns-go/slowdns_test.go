@@ -765,3 +765,81 @@ func TestNoisePrologueVariants(t *testing.T) {
 		t.Fatal("handshake prologue beda harus gagal di salah satu sisi")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Framing downstream service-binding (fix3)
+// ---------------------------------------------------------------------------
+
+func TestParsePacketsStrict(t *testing.T) {
+	// Aliran ber-prefiks lengkap -> dipecah.
+	var stream []byte
+	for _, p := range [][]byte{[]byte("alpha"), []byte("beta")} {
+		var l [2]byte
+		binary.BigEndian.PutUint16(l[:], uint16(len(p)))
+		stream = append(stream, l[:]...)
+		stream = append(stream, p...)
+	}
+	if got := parsePacketsStrict(stream); len(got) != 2 || string(got[0]) != "alpha" {
+		t.Fatalf("parsePacketsStrict aliran valid = %v, want [alpha beta]", got)
+	}
+	// Sisa/truncation -> nil (bukan paket parsial).
+	if got := parsePacketsStrict(append(append([]byte{}, stream...), 0x00, 0x05, 'x')); got != nil {
+		t.Fatalf("parsePacketsStrict dengan sisa harus nil, dapat %v", got)
+	}
+	// Ack kosong server 8 byte `00 01 00 ff 00 00 01 01` bukan aliran
+	// ber-prefiks -> nil.
+	ack := []byte{0x00, 0x01, 0x00, 0xff, 0x00, 0x00, 0x01, 0x01}
+	if got := parsePacketsStrict(ack); got != nil {
+		t.Fatalf("parsePacketsStrict ack 8 byte harus nil, dapat %v", got)
+	}
+	// Blob mentah (segmen KCP tanpa prefiks, u16 awal besar) -> nil.
+	raw := []byte{0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	if got := parsePacketsStrict(raw); got != nil {
+		t.Fatalf("parsePacketsStrict blob mentah harus nil, dapat %v", got)
+	}
+	if got := parsePacketsStrict(nil); got != nil {
+		t.Fatalf("parsePacketsStrict kosong harus nil, dapat %v", got)
+	}
+}
+
+func TestDecodeAnswerServiceBindingFraming(t *testing.T) {
+	domain := testDomain(t)
+	logf := func(string, ...interface{}) {}
+	name, err := dns.NewName(append([][]byte{[]byte("abcd1234")}, domain...))
+	if err != nil {
+		t.Fatalf("NewName: %v", err)
+	}
+
+	// Header ketat + aliran ber-prefiks 2 paket -> dipecah jadi 2 paket.
+	var stream []byte
+	for _, p := range [][]byte{[]byte("abc"), []byte("defg")} {
+		var l [2]byte
+		binary.BigEndian.PutUint16(l[:], uint16(len(p)))
+		stream = append(stream, l[:]...)
+		stream = append(stream, p...)
+	}
+	rdata := []byte{0, 0, 1, 0, 0, 0, byte(len(stream) + 1), 1}
+	rdata = append(rdata, stream...)
+	rr := dns.RR{Name: name, Type: dns.RRTypeHTTPS, Data: rdata}
+	if got := decodeAnswerPackets(rr, domain, logf); len(got) != 2 || string(got[0]) != "abc" || string(got[1]) != "defg" {
+		t.Fatalf("HTTPS aliran ber-prefiks = %v, want [abc defg]", got)
+	}
+
+	// Ack kosong 8 byte server (fix2 fallback mentah) -> SATU paket
+	// utuh 8 byte, bukan paket parsial hasil parse yang salah.
+	ack := []byte{0x00, 0x01, 0x00, 0xff, 0x00, 0x00, 0x01, 0x01}
+	rrAck := dns.RR{Name: name, Type: dns.RRTypeHTTPS, Data: ack}
+	if got := decodeAnswerPackets(rrAck, domain, logf); len(got) != 1 || !bytes.Equal(got[0], ack) {
+		t.Fatalf("HTTPS ack 8 byte = %v, want satu paket 8 byte", got)
+	}
+
+	// Payload mentah bukan aliran (mis. satu segmen tanpa prefiks) ->
+	// tetap satu paket utuh (perilaku lama dipertahankan).
+	payload := []byte("hello")
+	rdata2 := []byte{0, 0, 1, 0, 0, 0, 6, 1}
+	rdata2 = append(rdata2, payload...)
+	rr2 := dns.RR{Name: name, Type: dns.RRTypeSVCB, Data: rdata2}
+	if got := decodeAnswerPackets(rr2, domain, logf); len(got) != 1 || !bytes.Equal(got[0], payload) {
+		t.Fatalf("SVCB payload mentah = %v, want satu paket [hello]", got)
+	}
+}

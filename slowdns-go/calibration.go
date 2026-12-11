@@ -18,11 +18,15 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/xtaci/kcp-go/v5"
+	"github.com/xtaci/smux"
 	"wanz/slowdns/internal/dns"
+	"wanz/slowdns/internal/noise"
 	"wanz/slowdns/internal/shorttxt"
 	"wanz/slowdns/internal/turbotunnel"
 )
@@ -66,6 +70,12 @@ const (
 	goodputMaxQueriesPerSample = 64
 	// Budget QNAME untuk probe Short TXT (target ST ~128 byte).
 	goodputShortTXTQName = 128
+	// Budget satu probe kalibrasi terautentikasi (handshake Noise +
+	// ukur aliran): 6 detik per kandidat, paralel (fix3).
+	authCalibProbeBudget = 6 * time.Second
+	// Jendela ukur aliran setelah handshake selesai (fix3): maks 2
+	// detik menunggu byte terowongan pertama lewat satu stream smux.
+	authCalibFlowWindow = 2 * time.Second
 )
 
 const (
@@ -759,12 +769,221 @@ func raceAutomaticCandidates(ctx context.Context, cands []autoCandidate, proberF
 	return best.cand, best.q, true
 }
 
+// ---------------------------------------------------------------------------
+// Kalibrasi terautentikasi (fix3): race lewat sesi Noise sungguhan
+// ---------------------------------------------------------------------------
+
+// authenticatedProbeResult adalah hasil satu kandidat kalibrasi
+// terautentikasi: apakah handshake Noise (prologue
+// "dnstt-calibration/1") selesai, berapa lama, dan berapa byte data
+// terowongan TERDEKRIPSI yang mengalir lewat sesi itu. Byte wire
+// respons mentah TIDAK dihitung — ack kosong server (mis. jawaban
+// HTTPS 8 byte `00 01 00 ff 00 00 01 01` yang membanjir di tes fix2)
+// membawa nol byte terowongan dan tidak boleh memalsukan skor.
+type authenticatedProbeResult struct {
+	cand         autoCandidate
+	handshakeOK  bool
+	handshakeDur time.Duration
+	bytesRead    int
+	err          error
+}
+
+// authenticatedProber mengukur satu kandidat lewat sesi Noise sungguhan.
+type authenticatedProber func(ctx context.Context, cand autoCandidate) authenticatedProbeResult
+
+// selectAuthenticatedWinner memilih pemenang dari hasil race
+// terautentikasi: hanya kandidat yang handshake-nya selesai yang bisa
+// menang; di antara mereka, byte terbaca terbanyak menang, seri
+// diputus handshake tercepat. Kandidat tanpa handshake yang selesai
+// (err != nil) tidak pernah menang — ST tidak bisa menang secara acak
+// bila RX melayani.
+func selectAuthenticatedWinner(results []authenticatedProbeResult) (autoCandidate, bool) {
+	var best *authenticatedProbeResult
+	for i := range results {
+		r := &results[i]
+		if !r.handshakeOK {
+			continue
+		}
+		if best == nil || r.bytesRead > best.bytesRead ||
+			(r.bytesRead == best.bytesRead && r.handshakeDur < best.handshakeDur) {
+			best = r
+		}
+	}
+	if best == nil {
+		return autoCandidate{}, false
+	}
+	return best.cand, true
+}
+
+// probeAuthenticatedCandidate mengukur satu kandidat: bangun transport
+// + DNSPacketConn untuk qtype kandidat itu, KCP, lalu handshake Noise
+// lewat noise.NewCalibrationClient (prologue "dnstt-calibration/1")
+// memakai pubkey server dari profil. Bila handshake selesai, ukur
+// aliran lewat satu stream smux (server SSH di ujung terowongan
+// mengirim banner begitu stream dibuka). Kegagalan di tahap mana pun
+// dicatat di err; sumber daya selalu ditutup.
+func probeAuthenticatedCandidate(ctx context.Context, spec resolverSpec, domain dns.Name, pubkey []byte, cand autoCandidate, logf func(string, ...interface{})) authenticatedProbeResult {
+	res := authenticatedProbeResult{cand: cand}
+	if len(pubkey) == 0 {
+		res.err = fmt.Errorf("pubkey kosong")
+		return res
+	}
+	if logf == nil {
+		logf = func(string, ...interface{}) {}
+	}
+	tr, err := openTransport(spec)
+	if err != nil {
+		res.err = err
+		return res
+	}
+	defer tr.Close()
+
+	wire := cand.qtype
+	ednsLimit := calibrationResponseTier(cand.code, cand.shortTXT)
+	compactQuery := cand.code == payloadTypeTU || cand.code == payloadTypeLC
+	// MTU seperti openSession (qnameLimit 0 = default 255).
+	var mtu int
+	if cand.code == payloadTypeLC {
+		mtu = limitedTransportMTU(domain, 0)
+	} else {
+		mtu = dnsNameCapacity(domain, 0) - 8 - 1 - numPadding - 1
+	}
+	if mtu < 80 {
+		res.err = fmt.Errorf("MTU %d terlalu kecil", mtu)
+		return res
+	}
+	pconn := NewDNSPacketConnMode(tr.PacketConn, tr.addr, domain, wire, ednsLimit, 0, cand.shortTXT, compactQuery, logf)
+	defer pconn.Close()
+
+	conn, err := kcp.NewConn2(tr.addr, nil, 0, 0, pconn)
+	if err != nil {
+		res.err = err
+		return res
+	}
+	defer conn.Close()
+	conn.SetStreamMode(true)
+	conn.SetNoDelay(1, 20, 2, 1)
+	conn.SetACKNoDelay(!cand.shortTXT)
+	conn.SetWriteDelay(false)
+	conn.SetWindowSize(512, 512)
+	if !conn.SetMtu(mtu) {
+		res.err = fmt.Errorf("SetMtu gagal")
+		return res
+	}
+	// Deadline probe: maks 6 detik per kandidat (dibatasi deadline ctx).
+	deadline := time.Now().Add(authCalibProbeBudget)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		res.err = err
+		return res
+	}
+	t0 := time.Now()
+	rw, err := noise.NewCalibrationClient(conn, pubkey)
+	res.handshakeDur = time.Since(t0)
+	if err != nil {
+		res.err = err
+		return res
+	}
+	if rw == nil {
+		res.err = fmt.Errorf("server tidak meng-echo kalibrasi")
+		return res
+	}
+	defer rw.Close()
+	res.handshakeOK = true
+	res.bytesRead = measureAuthenticatedFlow(rw, deadline)
+	return res
+}
+
+// measureAuthenticatedFlow membuka satu stream smux di atas sesi Noise
+// yang sudah handshake lalu menghitung byte terowongan yang terbaca
+// sampai jendela habis (maks authCalibFlowWindow, dibatasi deadline).
+// 0 byte bukan error — handshake yang selesai tetap tercatat; skor
+// pemenang memakai byte ini sebagai pembeda. Tanpa menulis apa pun:
+// server SSH di ujung terowongan mengirim banner begitu stream dibuka.
+func measureAuthenticatedFlow(rw io.ReadWriteCloser, deadline time.Time) int {
+	window := time.Until(deadline)
+	if window > authCalibFlowWindow {
+		window = authCalibFlowWindow
+	}
+	if window <= 0 {
+		return 0
+	}
+	cfg := smux.DefaultConfig()
+	cfg.Version = 2
+	cfg.KeepAliveInterval = 10 * time.Second
+	cfg.KeepAliveTimeout = idleTimeout
+	cfg.MaxFrameSize = 32768
+	cfg.MaxReceiveBuffer = 16 * 1024 * 1024
+	cfg.MaxStreamBuffer = 4 * 1024 * 1024
+	sess, err := smux.Client(rw, cfg)
+	if err != nil {
+		return 0
+	}
+	defer sess.Close()
+	stream, err := sess.OpenStream()
+	if err != nil {
+		return 0
+	}
+	defer stream.Close()
+	if err := stream.SetReadDeadline(time.Now().Add(window)); err != nil {
+		return 0
+	}
+	buf := make([]byte, 4096)
+	total := 0
+	for {
+		n, err := stream.Read(buf)
+		total += n
+		if err != nil {
+			break
+		}
+	}
+	return total
+}
+
+// raceAuthenticatedCandidates mengukur semua kandidat secara paralel
+// lewat probe terautentikasi, mencatat hasil per kandidat ke LOG, lalu
+// memilih pemenang lewat selectAuthenticatedWinner. Mengembalikan
+// (pemenang, true) bila ada kandidat yang handshake-nya selesai.
+func raceAuthenticatedCandidates(ctx context.Context, cands []autoCandidate, probe authenticatedProber, logf func(string, ...interface{})) (autoCandidate, bool) {
+	if logf == nil {
+		logf = func(string, ...interface{}) {}
+	}
+	if len(cands) == 0 {
+		return autoCandidate{}, false
+	}
+	results := make([]authenticatedProbeResult, len(cands))
+	var wg sync.WaitGroup
+	for i, cand := range cands {
+		wg.Add(1)
+		go func(i int, cand autoCandidate) {
+			defer wg.Done()
+			results[i] = probe(ctx, cand)
+		}(i, cand)
+	}
+	wg.Wait()
+
+	for _, r := range results {
+		if r.handshakeOK {
+			logf("SlowDNS: kalibrasi terautentikasi • %s: handshake OK, %d byte dalam %v", candidateName(r.cand), r.bytesRead, r.handshakeDur.Round(time.Millisecond))
+		} else {
+			logf("SlowDNS: kalibrasi terautentikasi • %s: handshake gagal (%v)", candidateName(r.cand), r.err)
+		}
+	}
+	winner, ok := selectAuthenticatedWinner(results)
+	if ok {
+		logf("SlowDNS: kalibrasi AUTO memilih %s (terautentikasi)", candidateName(winner))
+	}
+	return winner, ok
+}
+
 // selectAutomaticRecord memilih tipe Automatic ala HC: budget per
 // percobaan default 6 detik, timeout total min(4*budget, 24 detik),
 // fast path findUsableAutomaticSession (kandidat cache dulu), gagal ->
 // race paralel antar kandidat; hasil race tidak valid -> lupakan cache
 // (recordSelectionCache.forget). Mengembalikan (wire, shortTXT, ok).
-func selectAutomaticRecord(spec resolverSpec, domain dns.Name, perAttemptBudget time.Duration, diagnostics bool, logf func(string, ...interface{})) (uint16, bool, bool) {
+func selectAutomaticRecord(spec resolverSpec, domain dns.Name, pubkey []byte, perAttemptBudget time.Duration, diagnostics bool, logf func(string, ...interface{})) (uint16, bool, bool) {
 	if logf == nil {
 		logf = func(string, ...interface{}) {}
 	}
@@ -791,6 +1010,39 @@ func selectAutomaticRecord(spec resolverSpec, domain dns.Name, perAttemptBudget 
 		sel = &s
 	}
 	cands := orderCandidatesWithCache(autoCandidates, sel)
+
+	// fix3: race terautentikasi dulu (bila pubkey tersedia) — tiap
+	// kandidat diukur lewat SESI NOISE SUNGGUHAN (NewCalibrationClient,
+	// prologue "dnstt-calibration/1"); hanya byte terowongan
+	// terdekripsi yang dihitung. Server tanpa -diagnostics hanya
+	// membalas ack kecil sehingga race mentah tidak pernah bisa
+	// memilih RX; race ini yang membedakan tipe yang benar-benar
+	// dilayani server (RX/VX) dari tipe yang query-nya tidak dijawab
+	// (ST). Gagal di sini -> jatuh ke race mentah di bawah (server
+	// lama tanpa prologue kalibrasi), bukan langsung gagal.
+	if len(pubkey) > 0 {
+		authCtx, authCancel := context.WithTimeout(context.Background(), selectAutomaticTotalBudgetMax)
+		winner, ok := raceAuthenticatedCandidates(authCtx, cands, func(actx context.Context, cand autoCandidate) authenticatedProbeResult {
+			return probeAuthenticatedCandidate(actx, spec, domain, pubkey, cand, logf)
+		}, logf)
+		authCancel()
+		if ok {
+			ednsLimit := calibrationResponseTier(winner.code, winner.shortTXT)
+			token := calibrationToken(255, ednsLimit)
+			calibrationCache.put(key, calibrationCacheEntry{
+				qtype: winner.qtype, shortTXT: winner.shortTXT,
+				qnameLimit: 255, ednsLimit: ednsLimit,
+				token: token, updated: time.Now(),
+			})
+			recordSelectionCache.put(key, recordSelection{
+				code: winner.code, qtype: winner.qtype, shortTXT: winner.shortTXT,
+				qnameLimit: 255, ednsLimit: ednsLimit, token: token,
+			})
+			return winner.qtype, winner.shortTXT, true
+		}
+		logf("SlowDNS: kalibrasi terautentikasi: tidak ada tipe yang handshake-nya selesai, coba race mentah")
+	}
+
 	winner, quality, ok := raceAutomaticCandidates(ctx, cands, func(cand autoCandidate) calibrationProber {
 		return goodputProber(spec, domain, cand, diagnostics, nil)
 	}, logf)
