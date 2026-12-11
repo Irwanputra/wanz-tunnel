@@ -24,6 +24,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Restore binary assets
         run: |
+          # git does not track empty dirs; app/libs, font and drawable-nodpi
+          # hold only base64-restored binaries, so create them first.
+          mkdir -p gradle/wrapper app/libs app/src/main/res/font app/src/main/res/drawable-nodpi
           base64 -d tools/ci-assets/gradle-wrapper.jar.b64 > gradle/wrapper/gradle-wrapper.jar
           base64 -d tools/ci-assets/hev-socks5-tunnel.aar.b64 > app/libs/hev-socks5-tunnel.aar
           base64 -d tools/ci-assets/roboto.ttf.b64 > app/src/main/res/font/roboto.ttf
